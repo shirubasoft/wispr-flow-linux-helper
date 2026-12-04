@@ -75,4 +75,4 @@ jobs:
             Clean-room Wispr Flow Linux helper binaries (Unlicense / public domain).
 
             Prebuilt for x86_64 and aarch64; consumed by the
-            wispr-flow-linux package build.
+            shirubasoft/wispr-flow-linux package build.
