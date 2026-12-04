@@ -191,6 +191,50 @@ function isStatusTitle(title) {
     return STATUS_TITLE_RE.test(title ?? '');
 }
 
+// How often the pointer watch samples the pointer while it is near a status
+// pill, and while it is not (see _pointerTick).
+const POINTER_POLL_NEAR_MS = 20;
+const POINTER_POLL_FAR_MS = 250;
+// How far outside the status window's rect still counts as "near" it.
+const POINTER_NEAR_MARGIN = 48;
+
+// The status pill's published painted box in stage coordinates, or its whole
+// frame when the app publishes none. The title box is relative to the frame
+// origin (see _applyStatusShape), so the stage box is just frame + offset.
+function statusBox(win) {
+    const f = win.get_frame_rect();
+    const m = STATUS_TITLE_RE.exec(win.get_title() ?? '');
+    if (!m || m[1] === undefined)
+        return {x: f.x, y: f.y, width: f.width, height: f.height};
+    const [x, y, width, height] = m.slice(1).map(Number);
+    return {x: f.x + x, y: f.y + y, width, height};
+}
+
+function rectContains(r, px, py, margin = 0) {
+    return px >= r.x - margin && px < r.x + r.width + margin &&
+        py >= r.y - margin && py < r.y + r.height + margin;
+}
+
+// Make Clutter re-pick the actor under the pointer. Its pointer delivery
+// caches the last pick, so a changed clip on the status window does not take
+// effect until something invalidates that cache; turning an actor (and every
+// reactive descendant, the surface actor included) non-reactive does, and
+// turning it straight back on leaves it as it was.
+function forceRepick(actor) {
+    const flipped = [];
+    const walk = a => {
+        if (a.reactive) {
+            a.reactive = false;
+            flipped.push(a);
+        }
+        for (const c of a.get_children())
+            walk(c);
+    };
+    walk(actor);
+    for (const a of flipped)
+        a.reactive = true;
+}
+
 export default class WindowBridgeExtension extends Extension {
     enable() {
         // Wispr windows we changed -> their state before we touched them, and
@@ -257,6 +301,144 @@ export default class WindowBridgeExtension extends Extension {
             [global.window_manager, 'switch-workspace'],
         ])
             this._clickThroughSignals.push([obj, obj.connect(name, rescan)]);
+
+        // Keep the pill's clip honest for real pointer delivery.
+        this._pointerInBox = new Map();
+        this._pointerTimerId = 0;
+        this._handBackId = 0;
+        this._schedulePointerWatch(POINTER_POLL_FAR_MS);
+    }
+
+    // Clutter honours the status window's clip when it picks, but real pointer
+    // delivery keeps using its last pick until the pointer leaves the whole
+    // window's rect. So once the pointer has been on the pill the transparent
+    // part of the window still swallows hover and clicks meant for the window
+    // beneath, and when the box grows (a card or tooltip appears) the window
+    // beneath keeps the pointer and the card's buttons get no clicks. On every
+    // crossing of the published box, force a re-pick: of the status window
+    // when the pointer leaves the box, of the window under it when the pointer
+    // enters. Mutter delivers Wayland pointer motion without a stage signal an
+    // extension can hook, so poll the pointer: fast while it is near a pill,
+    // slowly otherwise. (wispr-flow-linux/wispr-flow-linux#159, item 2.)
+    _schedulePointerWatch(ms) {
+        this._pointerPollMs = ms;
+        this._pointerTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            let next = POINTER_POLL_FAR_MS;
+            try {
+                next = this._pointerTick();
+            } catch (e) {}
+            if (next === this._pointerPollMs)
+                return GLib.SOURCE_CONTINUE;
+            this._schedulePointerWatch(next);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _pointerTick() {
+        const [px, py] = global.get_pointer();
+        let near = false;
+        for (const win of this._statusWins) {
+            const actor = win.get_compositor_private();
+            // Hidden, or click-through for a fullscreen app (nothing to pick).
+            if (!actor || win.minimized || !actor.visible ||
+                this._clickThroughSaved.has(win)) {
+                this._pointerInBox.delete(win);
+                continue;
+            }
+            const frame = win.get_frame_rect();
+            if (rectContains(frame, px, py, POINTER_NEAR_MARGIN))
+                near = true;
+            const inside = rectContains(statusBox(win), px, py);
+            const before = this._pointerInBox.get(win);
+            this._pointerInBox.set(win, inside);
+            // Outside the window's rect the pick is not cached on it.
+            if (before === undefined || before === inside ||
+                !rectContains(frame, px, py))
+                continue;
+            if (inside) {
+                const below = this._windowActorAt(px, py, win);
+                if (below)
+                    forceRepick(below);
+            } else {
+                forceRepick(actor);
+            }
+        }
+        return near ? POINTER_POLL_NEAR_MS : POINTER_POLL_FAR_MS;
+    }
+
+    // Topmost window actor other than `except` showing at (px, py).
+    _windowActorAt(px, py, except) {
+        const ws = global.workspace_manager.get_active_workspace();
+        const actors = global.get_window_actors();
+        for (let i = actors.length - 1; i >= 0; i--) {
+            const a = actors[i];
+            const w = a.meta_window;
+            if (!w || w === except || w.minimized || !a.visible)
+                continue;
+            if (!w.located_on_workspace(ws))
+                continue;
+            if (rectContains(w.get_frame_rect(), px, py))
+                return a;
+        }
+        return null;
+    }
+
+    _isStatusWindow(win) {
+        try {
+            return win?.get_wm_class() === WISPR_WM_CLASS &&
+                isStatusTitle(win.get_title());
+        } catch (e) {
+            return false;
+        }
+    }
+
+    _pointerOnStatus(win) {
+        const [px, py] = global.get_pointer();
+        return rectContains(statusBox(win), px, py);
+    }
+
+    // The status window is sticky and kept above, so whenever Mutter picks a
+    // default focus (a window minimized or closed, a workspace switch) it
+    // picks the invisible-looking pill, and typing goes nowhere. When the pill
+    // gets focus without the pointer on it, hand focus to the most recently
+    // used window on the active workspace instead; a click on the pill keeps
+    // it, so its popups still open in front. Deferred: Mutter is mid focus
+    // change when it notifies. (wispr-flow-linux/wispr-flow-linux#159, item 1.)
+    _maybeHandBackFocus(win) {
+        if (this._handBackId || !this._isStatusWindow(win))
+            return;
+        if (this._pointerOnStatus(win))
+            return;
+        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._idleIds.delete(id);
+            this._handBackId = 0;
+            try {
+                if (global.display.get_focus_window() !== win ||
+                    this._pointerOnStatus(win))
+                    return GLib.SOURCE_REMOVE;
+                const time = global.get_current_time();
+                const target = this._mruWindow(win);
+                if (target)
+                    target.activate(time);
+                else
+                    global.display.unset_input_focus?.(time);
+            } catch (e) {}
+            return GLib.SOURCE_REMOVE;
+        });
+        this._handBackId = id;
+        this._idleIds.add(id);
+    }
+
+    _mruWindow(except) {
+        const ws = global.workspace_manager.get_active_workspace();
+        for (const w of global.display.get_tab_list(Meta.TabList.NORMAL, ws)) {
+            if (!w || w === except || w.minimized || w.is_skip_taskbar())
+                continue;
+            if (this._isStatusWindow(w))
+                continue;
+            return w;
+        }
+        return null;
     }
 
     // While a fullscreen window is showing on the pill's monitor, make the
@@ -496,9 +678,10 @@ export default class WindowBridgeExtension extends Extension {
                     this._pinStatusBottomCenter(win)
                 );
                 this._statusWins.add(win);
-                this._connectWin(win, 'unmanaged', () =>
-                    this._statusWins.delete(win)
-                );
+                this._connectWin(win, 'unmanaged', () => {
+                    this._statusWins.delete(win);
+                    this._pointerInBox?.delete(win);
+                });
                 // Re-evaluate if the pill lands on a different monitor.
                 this._connectWin(win, 'position-changed', () =>
                     this._updateClickThrough(win)
@@ -630,6 +813,12 @@ export default class WindowBridgeExtension extends Extension {
             } catch (e) {}
         });
         this._statusWins?.clear();
+        if (this._pointerTimerId) {
+            GLib.source_remove(this._pointerTimerId);
+            this._pointerTimerId = 0;
+        }
+        this._pointerInBox?.clear();
+        this._handBackId = 0;
         for (const id of this._idleIds ?? [])
             GLib.source_remove(id);
         this._idleIds?.clear();
@@ -665,6 +854,9 @@ export default class WindowBridgeExtension extends Extension {
 
     _onFocusChanged() {
         const win = global.display.get_focus_window();
+
+        if (win)
+            this._maybeHandBackFocus(win);
 
         // Re-arm the title watcher on the newly focused window.
         if (win !== this._focusWindow) {
