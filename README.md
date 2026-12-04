@@ -1,5 +1,11 @@
 # wispr-flow-linux-helper
 
+> **shirubasoft fork** of [`wispr-flow-linux/helper`](https://github.com/wispr-flow-linux/helper).
+> Its tagged releases feed the packages built by
+> [`shirubasoft/wispr-flow-linux`](https://github.com/shirubasoft/wispr-flow-linux)
+> (see `helper-version.txt` there). Upstream remains the source of truth for the
+> IPC contract; fixes made here should also be offered upstream.
+
 > Standalone repo (`github.com/wispr-flow-linux/helper`), split out of the
 > `wispr-flow-linux` monorepo. Tagged `v*` releases publish prebuilt
 > `wispr-flow-linux-helper-x86_64` and `wispr-flow-linux-helper-aarch64`
