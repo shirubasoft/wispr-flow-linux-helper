@@ -519,8 +519,11 @@ export default class WindowBridgeExtension extends Extension {
     // whole session went with it). Only read and save the drop position
     // here; the re-pin runs from an idle callback once the grab is gone.
     _onGrabOpEnd(win) {
-        if (!win || win !== this._movingStatus)
+        if (!win || win !== this._movingStatus) {
+            // Pins skipped while another window was dragged catch up here.
+            this._repinWhenIdle();
             return;
+        }
         try {
             const frame = win.get_frame_rect();
             const monitor = win.get_monitor();
@@ -540,12 +543,22 @@ export default class WindowBridgeExtension extends Extension {
         } catch (e) {}
         // _movingStatus stays set until the idle runs, so the pin and the
         // pointer tick leave the dropped window alone until then.
+        this._repinWhenIdle();
+    }
+
+    // Re-pin every pill once the current grab has been torn down.
+    _repinWhenIdle() {
+        if (this._repinId)
+            return;
         const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._idleIds.delete(id);
-            this._movingStatus = null;
+            this._repinId = 0;
+            if (!global.display.is_grabbed?.())
+                this._movingStatus = null;
             this._statusWins.forEach(w => this._pinStatusBottomCenter(w));
             return GLib.SOURCE_REMOVE;
         });
+        this._repinId = id;
         this._idleIds.add(id);
     }
 
@@ -982,6 +995,10 @@ export default class WindowBridgeExtension extends Extension {
         try {
             if (win.is_destroyed?.() || win === this._movingStatus)
                 return;
+            // Never move a window while any grab is in progress (see
+            // _onGrabOpEnd); the next pin after it ends puts the pill right.
+            if (global.display.is_grabbed?.())
+                return;
             const rect = win.get_frame_rect();
             const {width, height} = rect;
             const pos = this._statusPos;
@@ -1099,6 +1116,7 @@ export default class WindowBridgeExtension extends Extension {
         }
         this._pointerInBox?.clear();
         this._handBackId = 0;
+        this._repinId = 0;
         for (const id of this._idleIds ?? [])
             GLib.source_remove(id);
         this._idleIds?.clear();
