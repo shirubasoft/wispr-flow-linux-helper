@@ -130,14 +130,22 @@ const CAN_SET_TYPE = typeof Meta.Window.prototype.set_type === 'function';
 // Mutter refuses focus to a newly mapped window that is mostly (60%+)
 // covered by "above" windows and stacks it under the focused one
 // (window_would_mostly_be_covered_by_always_above_window in
-// src/core/window.c). The status window is mostly transparent canvas around
-// the pill (512x614 in 1.6.1209 and 1.6.1264, bottom-centred), so raising it
-// at that size takes focus from anything small that maps there, including
-// wl-clipboard's surface, which then waits for focus forever and hangs copy
-// and paste. Keep the pill above only while its window is no bigger than
-// this; linux-status-compact.sh in the app repo makes it 200x110.
+// src/core/window.c). It judges cover by frame rects, so the input clip
+// (see statusBox) does not help. On GNOME the status window keeps Wispr's own
+// size (512x614 in 1.6.1209 to 1.6.1337, bottom-centred) so the hover
+// toolbar and the toasts above the pill fit; kept above at that size it would
+// take focus from anything small that maps there, wl-clipboard's surface
+// included, which then waits for focus forever and hangs copy and paste. So a
+// status window bigger than this drops its above state from each new
+// window's creation until that window has been shown (see _onWindowCreated).
+// linux-status-compact.sh in the app repo makes it 200x110 off GNOME, which
+// needs none of this.
 const STATUS_ABOVE_MAX_WIDTH = 256;
 const STATUS_ABOVE_MAX_HEIGHT = 160;
+
+// How long a new window may stay unshown before a big status window takes
+// its above state back anyway (windows created hidden, never shown).
+const MAP_PENDING_TIMEOUT_MS = 1000;
 
 // Re-snap tolerance: skip re-positioning if we're already within this many
 // pixels of the target, so our own `position-changed` handler doesn't loop
@@ -245,6 +253,10 @@ export default class WindowBridgeExtension extends Extension {
         this._aboveWatched = new Set();
         this._statusWired = new Set();
         this._idleIds = new Set();
+        // New windows not shown yet -> {ids, timeoutId}; see _onWindowCreated.
+        this._mapPending = new Map();
+        this._createdId = global.display.connect('window-created',
+            (_d, w) => this._onWindowCreated(w));
 
         // Must exist before the sweep below wires an already-open status pill.
         this._statusWins = new Set();
@@ -713,13 +725,65 @@ export default class WindowBridgeExtension extends Extension {
             const {width, height} = win.get_frame_rect();
             const small = width <= STATUS_ABOVE_MAX_WIDTH &&
                 height <= STATUS_ABOVE_MAX_HEIGHT;
-            if (small && !win.is_above())
+            const want = small || this._mapPending.size === 0;
+            if (want && !win.is_above())
                 win.make_above();
-            else if (!small && win.is_above())
+            else if (!want && win.is_above())
                 win.unmake_above();
         } catch (e) {
             // Window can vanish mid-call; nothing to clean up either way.
         }
+    }
+
+    // A window was created: Mutter decides whether it takes focus when it is
+    // first shown (see STATUS_ABOVE_MAX_WIDTH), so a big status window gives
+    // up its above state until then. 'shown' is emitted after that decision.
+    _onWindowCreated(win) {
+        if (!win || this._mapPending.has(win) || this._statusWins.has(win))
+            return;
+        const entry = {ids: [], timeoutId: 0};
+        const done = () => this._endMapPending(win);
+        try {
+            entry.ids.push(win.connect('shown', done));
+            entry.ids.push(win.connect('unmanaged', done));
+        } catch (e) {
+            return;
+        }
+        entry.timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+            MAP_PENDING_TIMEOUT_MS, () => {
+                entry.timeoutId = 0;
+                done();
+                return GLib.SOURCE_REMOVE;
+            });
+        this._mapPending.set(win, entry);
+        this._aboveWatched.forEach(w => this._updateStatusAbove(w));
+    }
+
+    _dropMapPending(win) {
+        const entry = this._mapPending.get(win);
+        if (!entry)
+            return false;
+        this._mapPending.delete(win);
+        for (const id of entry.ids) {
+            try {
+                win.disconnect(id);
+            } catch (e) {}
+        }
+        if (entry.timeoutId)
+            GLib.source_remove(entry.timeoutId);
+        return true;
+    }
+
+    _endMapPending(win) {
+        if (!this._dropMapPending(win))
+            return;
+        // Deferred, out of meta_window_show and its focus and stacking.
+        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._idleIds.delete(id);
+            this._aboveWatched.forEach(w => this._updateStatusAbove(w));
+            return GLib.SOURCE_REMOVE;
+        });
+        this._idleIds.add(id);
     }
 
     _pinStatusBottomCenter(win) {
@@ -795,6 +859,12 @@ export default class WindowBridgeExtension extends Extension {
     }
 
     disable() {
+        if (this._createdId) {
+            global.display.disconnect(this._createdId);
+            this._createdId = 0;
+        }
+        for (const w of [...(this._mapPending?.keys() ?? [])])
+            this._dropMapPending(w);
         if (this._mapId) {
             global.window_manager.disconnect(this._mapId);
             this._mapId = 0;
