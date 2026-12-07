@@ -512,10 +512,15 @@ export default class WindowBridgeExtension extends Extension {
 
     // A move of the pill ended (ours or Super+drag): keep it where it was
     // dropped, or go back to the default spot when dropped near it.
+    //
+    // Nothing here may move a window. grab-op-end is emitted while Mutter is
+    // still tearing the drag down, and calling move_frame() on the dragged
+    // window from inside it segfaulted gnome-shell 50.1 (2026-12-07, the
+    // whole session went with it). Only read and save the drop position
+    // here; the re-pin runs from an idle callback once the grab is gone.
     _onGrabOpEnd(win) {
         if (!win || win !== this._movingStatus)
             return;
-        this._movingStatus = null;
         try {
             const frame = win.get_frame_rect();
             const monitor = win.get_monitor();
@@ -533,7 +538,15 @@ export default class WindowBridgeExtension extends Extension {
             }
             saveStatusPosition(this._statusPos);
         } catch (e) {}
-        this._statusWins.forEach(w => this._pinStatusBottomCenter(w));
+        // _movingStatus stays set until the idle runs, so the pin and the
+        // pointer tick leave the dropped window alone until then.
+        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._idleIds.delete(id);
+            this._movingStatus = null;
+            this._statusWins.forEach(w => this._pinStatusBottomCenter(w));
+            return GLib.SOURCE_REMOVE;
+        });
+        this._idleIds.add(id);
     }
 
     // Topmost window actor other than `except` showing at (px, py).
