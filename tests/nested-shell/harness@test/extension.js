@@ -39,6 +39,25 @@ export default class Harness extends Extension {
         const moveTo = (x, y) => ptr.notify_absolute_motion(now(), x, y);
         const btn = s => ptr.notify_button(now(), Clutter.BUTTON_PRIMARY, s);
         say(`start frame=${r(w.get_frame_rect())} box=${r(box(w))} bridge=${!!bridge()} state=${Main.extensionManager.lookup('wispr-flow-window-bridge@wispr.flow')?.state}`);
+        const hb = box(w);
+        for (let k = 0; k < 3; k++) {
+            moveTo(hb.x - 300, hb.y - 300); await sleep(400);
+            say(`hover-out ${k}`);
+            moveTo(hb.x + hb.width / 2, hb.y + hb.height / 2); await sleep(600);
+            say(`hover-in ${k} lifted=${w.get_compositor_private().get_parent() === global.top_window_group}`);
+        }
+        moveTo(hb.x - 300, hb.y - 300); await sleep(400);
+        if (GLib.getenv('HARNESS_HOVER_ONLY')) {
+            const a = w.get_compositor_private();
+            a.get_parent().remove_child(a); global.window_group.add_child(a);
+            for (let k = 0; k < 2; k++) {
+                moveTo(hb.x - 300, hb.y - 300); await sleep(400);
+                say(`unlifted-out ${k}`);
+                moveTo(hb.x + hb.width / 2, hb.y + hb.height / 2); await sleep(600);
+                say(`unlifted-in ${k} lifted=${a.get_parent() === global.top_window_group}`);
+            }
+            say('DONE'); return;
+        }
         const b0 = box(w);
         const hx = b0.x + b0.width / 2, hy = b0.y + b0.height / 2;
         // Pill-centre drop targets: far away, back near home (snaps home),
@@ -65,6 +84,15 @@ export default class Harness extends Extension {
             const c = box(w); const pick = global.stage.get_actor_at_pos(Clutter.PickMode.ALL, c.x + c.width / 2, c.y + c.height / 2);
             let p = pick; while (p && p !== a) p = p.get_parent();
             say(`  lifted=${a.get_parent() === global.top_window_group} pickIsPill=${p === a} pick=${pick?.constructor?.name}`);
+        }
+        // Hover again after the drags: the client must still get the pointer.
+        await sleep(800);
+        const ab = box(w);
+        for (let k = 0; k < 3; k++) {
+            moveTo(ab.x - 300, ab.y - 300); await sleep(400);
+            say(`after-drag-out ${k}`);
+            moveTo(ab.x + ab.width / 2, ab.y + ab.height / 2); await sleep(600);
+            say(`after-drag-in ${k} box=${r(ab)}`);
         }
         say('DONE');
     }
