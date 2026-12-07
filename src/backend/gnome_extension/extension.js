@@ -15,8 +15,10 @@
 //     GetWindowList()    -> (s)   JSON array of the same shape (normal windows)
 //     FocusChanged(s)             signal carrying the focused-window JSON
 
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
@@ -206,6 +208,50 @@ const POINTER_POLL_FAR_MS = 250;
 // How far outside the status window's rect still counts as "near" it.
 const POINTER_NEAR_MARGIN = 48;
 
+// Dragging the pill. Wayland gives the app no way to move its own window, so
+// Wispr's drag gesture is off on Linux (linux-disable-pill-drag.sh) and the
+// extension does it instead: a left press on the pill's box that moves this
+// far turns into a compositor window move (Super+drag works too). The drop
+// spot is saved in STATUS_POSITION_FILE; dropping within STATUS_HOME_SNAP of
+// the default bottom-centre spot goes back to the default.
+const STATUS_DRAG_THRESHOLD = 6;
+const STATUS_HOME_SNAP = 40;
+// Keep at least this much of the window's bottom (where the pill sits) and of
+// its centre (likewise) on its monitor. The pill may go over the dock and the
+// top bar: its actor lives in global.top_window_group, above Shell chrome
+// (see _liftStatus).
+const STATUS_MIN_BOTTOM = 48;
+const STATUS_MIN_SIDE = 48;
+const STATUS_POSITION_FILE = GLib.build_filenamev(
+    [GLib.get_user_config_dir(), 'wispr-flow-linux', 'status-position.json']);
+
+function loadStatusPosition() {
+    try {
+        const [ok, bytes] = GLib.file_get_contents(STATUS_POSITION_FILE);
+        if (!ok)
+            return null;
+        const p = JSON.parse(new TextDecoder().decode(bytes));
+        if (Number.isFinite(p?.fx) && Number.isFinite(p?.fy) &&
+            Number.isInteger(p?.monitor))
+            return {fx: p.fx, fy: p.fy, monitor: p.monitor};
+    } catch (e) {}
+    return null;
+}
+
+function saveStatusPosition(pos) {
+    try {
+        if (!pos) {
+            GLib.unlink(STATUS_POSITION_FILE);
+            return;
+        }
+        GLib.mkdir_with_parents(GLib.path_get_dirname(STATUS_POSITION_FILE),
+            0o755);
+        GLib.file_set_contents(STATUS_POSITION_FILE, JSON.stringify(pos));
+    } catch (e) {
+        log(`wispr-flow-window-bridge: saving the pill position failed: ${e}`);
+    }
+}
+
 // The status pill's published painted box in stage coordinates, or its whole
 // frame when the app publishes none. The title box is relative to the frame
 // origin (see _applyStatusShape), so the stage box is just frame + offset.
@@ -255,6 +301,22 @@ export default class WindowBridgeExtension extends Extension {
         this._idleIds = new Set();
         // New windows not shown yet -> {ids, timeoutId}; see _onWindowCreated.
         this._mapPending = new Map();
+        // Pill dragging: see _trackPillDrag and _onGrabOpEnd.
+        this._statusPos = loadStatusPosition();
+        this._buttonDown = false;
+        this._press = null;
+        this._movingStatus = null;
+        this._enabled = true;
+        const relift = () => this._statusWins.forEach(w => this._liftStatus(w));
+        this._liftSignals = [
+            [Main.overview, Main.overview.connect('showing', relift)],
+            [Main.overview, Main.overview.connect('hidden', relift)],
+            [Main.sessionMode, Main.sessionMode.connect('updated', relift)],
+        ];
+        this._grabBeginId = global.display.connect('grab-op-begin',
+            (_d, w) => this._onGrabOpBegin(w));
+        this._grabEndId = global.display.connect('grab-op-end',
+            (_d, w) => this._onGrabOpEnd(w));
         this._createdId = global.display.connect('window-created',
             (_d, w) => this._onWindowCreated(w));
 
@@ -347,7 +409,9 @@ export default class WindowBridgeExtension extends Extension {
     }
 
     _pointerTick() {
-        const [px, py] = global.get_pointer();
+        const [px, py, mods] = global.get_pointer();
+        this._trackPillDrag(px, py,
+            (mods & Clutter.ModifierType.BUTTON1_MASK) !== 0);
         let near = false;
         for (const win of this._statusWins) {
             const actor = win.get_compositor_private();
@@ -376,6 +440,126 @@ export default class WindowBridgeExtension extends Extension {
             }
         }
         return near ? POINTER_POLL_NEAR_MS : POINTER_POLL_FAR_MS;
+    }
+
+    // Turn a left press on a pill that moves past STATUS_DRAG_THRESHOLD into
+    // a compositor move of its window. The pointer watch samples the button
+    // state, since a Wayland client's input never reaches the shell's actors.
+    _trackPillDrag(px, py, down) {
+        const wasDown = this._buttonDown;
+        this._buttonDown = down;
+        if (!down) {
+            this._press = null;
+            return;
+        }
+        if (!wasDown) {
+            // A fresh press: only one that starts on a pill can drag it.
+            this._press = null;
+            for (const win of this._statusWins) {
+                const actor = win.get_compositor_private();
+                if (!actor || win.minimized || !actor.visible ||
+                    this._clickThroughSaved.has(win))
+                    continue;
+                if (rectContains(statusBox(win), px, py)) {
+                    this._press = {win, x: px, y: py};
+                    break;
+                }
+            }
+            return;
+        }
+        const press = this._press;
+        if (!press || this._movingStatus ||
+            Math.hypot(px - press.x, py - press.y) < STATUS_DRAG_THRESHOLD)
+            return;
+        this._press = null;
+        try {
+            const backend = global.stage.get_context().get_backend();
+            press.win.begin_grab_op(Meta.GrabOp.MOVING,
+                backend.get_pointer_sprite(global.stage),
+                global.get_current_time(),
+                new Graphene.Point({x: press.x, y: press.y}));
+        } catch (e) {
+            log(`wispr-flow-window-bridge: starting the pill drag failed: ${e}`);
+        }
+    }
+
+    _onGrabOpBegin(win) {
+        if (this._statusWins.has(win))
+            this._movingStatus = win;
+    }
+
+    // Keep the pill's actor in global.top_window_group, above Shell chrome
+    // (the dock, the top bar), so it can be dropped over them. Back in
+    // global.window_group while the screen is locked or the overview is up,
+    // so it never shows over the lock screen and stays out of the overview.
+    _liftStatus(win) {
+        try {
+            const actor = win.get_compositor_private();
+            const parent = actor?.get_parent();
+            if (!parent)
+                return;
+            const lift = this._enabled && !Main.sessionMode.isLocked &&
+                !Main.overview.visible;
+            const target = lift ? global.top_window_group : global.window_group;
+            if (parent === target)
+                return;
+            parent.remove_child(actor);
+            target.add_child(actor);
+        } catch (e) {
+            log(`wispr-flow-window-bridge: restacking the pill failed: ${e}`);
+        }
+    }
+
+    // A move of the pill ended (ours or Super+drag): keep it where it was
+    // dropped, or go back to the default spot when dropped near it.
+    //
+    // Nothing here may move a window. grab-op-end is emitted while Mutter is
+    // still tearing the drag down, and calling move_frame() on the dragged
+    // window from inside it segfaulted gnome-shell 50.1 (2026-12-07, the
+    // whole session went with it). Only read and save the drop position
+    // here; the re-pin runs from an idle callback once the grab is gone.
+    _onGrabOpEnd(win) {
+        if (!win || win !== this._movingStatus) {
+            // Pins skipped while another window was dragged catch up here.
+            this._repinWhenIdle();
+            return;
+        }
+        try {
+            const frame = win.get_frame_rect();
+            const monitor = win.get_monitor();
+            const {homeX, homeY} = this._statusHome(win, monitor);
+            if (Math.abs(frame.x - homeX) <= STATUS_HOME_SNAP &&
+                Math.abs(frame.y - homeY) <= STATUS_HOME_SNAP) {
+                this._statusPos = null;
+            } else {
+                const mon = global.display.get_monitor_geometry(monitor);
+                this._statusPos = {
+                    fx: (frame.x + frame.width / 2 - mon.x) / mon.width,
+                    fy: (frame.y + frame.height - mon.y) / mon.height,
+                    monitor,
+                };
+            }
+            saveStatusPosition(this._statusPos);
+        } catch (e) {}
+        // _movingStatus stays set until the idle runs, so the pin and the
+        // pointer tick leave the dropped window alone until then.
+        this._repinWhenIdle();
+    }
+
+    // Re-pin every pill once the current grab has been torn down.
+    _repinWhenIdle() {
+        if (this._repinId)
+            return;
+        const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._idleIds.delete(id);
+            this._repinId = 0;
+            if (!global.display.is_grabbed?.())
+                this._movingStatus = null;
+            this._statusWins.forEach(w => this._pinStatusBottomCenter(w));
+            return GLib.SOURCE_REMOVE;
+        });
+        this._repinId = id;
+        this._idleIds.add(id);
     }
 
     // Topmost window actor other than `except` showing at (px, py).
@@ -683,6 +867,7 @@ export default class WindowBridgeExtension extends Extension {
             if (isStatusTitle(win.get_title()) && !this._statusWired.has(win)) {
                 this._statusWired.add(win);
                 this._pinStatusBottomCenter(win);
+                this._liftStatus(win);
                 this._connectWin(win, 'position-changed', () =>
                     this._pinStatusBottomCenter(win)
                 );
@@ -786,21 +971,51 @@ export default class WindowBridgeExtension extends Extension {
         this._idleIds.add(id);
     }
 
+    // The work area of `monitor` and the default (bottom-centre) frame
+    // origin there for the status window, plus the lowest its bottom may go.
+    _statusHome(win, monitor) {
+        const area = global.workspace_manager.get_active_workspace()
+            .get_work_area_for_monitor(monitor);
+        const {width, height} = win.get_frame_rect();
+        const mon = global.display.get_monitor_geometry(monitor);
+        // A fixed dock is outside the work area already; an autohiding
+        // one is not, so keep clear of its box as well.
+        const maxBottom = Math.min(area.y + area.height,
+            mon.y + mon.height - bottomDockHeight(monitor)) - STATUS_DOCK_GAP;
+        return {
+            area, maxBottom,
+            homeX: Math.round(area.x + (area.width - width) / 2),
+            homeY: Math.round(maxBottom - height),
+        };
+    }
+
+    // Put the status window where the user dropped it (see _onGrabOpEnd),
+    // kept inside the work area, or at the bottom centre by default.
     _pinStatusBottomCenter(win) {
         try {
-            if (win.is_destroyed?.())
+            if (win.is_destroyed?.() || win === this._movingStatus)
                 return;
-            const area = win.get_work_area_current_monitor();
+            // Never move a window while any grab is in progress (see
+            // _onGrabOpEnd); the next pin after it ends puts the pill right.
+            if (global.display.is_grabbed?.())
+                return;
             const rect = win.get_frame_rect();
             const {width, height} = rect;
-            const x = Math.round(area.x + (area.width - width) / 2);
-            const monitor = win.get_monitor();
-            const mon = global.display.get_monitor_geometry(monitor);
-            // A fixed dock is outside the work area already; an autohiding
-            // one is not, so keep clear of its box as well.
-            const bottom = Math.min(area.y + area.height,
-                mon.y + mon.height - bottomDockHeight(monitor));
-            const y = Math.round(bottom - STATUS_DOCK_GAP - height);
+            const pos = this._statusPos;
+            const monitor = pos && pos.monitor < global.display.get_n_monitors()
+                ? pos.monitor : win.get_monitor();
+            const {homeX, homeY} = this._statusHome(win, monitor);
+            let x = homeX, y = homeY;
+            if (pos) {
+                const mon = global.display.get_monitor_geometry(monitor);
+                const cx = Math.min(Math.max(mon.x + pos.fx * mon.width,
+                    mon.x + STATUS_MIN_SIDE),
+                mon.x + mon.width - STATUS_MIN_SIDE);
+                const bottom = Math.min(Math.max(mon.y + pos.fy * mon.height,
+                    mon.y + STATUS_MIN_BOTTOM), mon.y + mon.height);
+                x = Math.round(cx - width / 2);
+                y = Math.round(bottom - height);
+            }
             if (
                 Math.abs(rect.x - x) <= STATUS_POSITION_TOLERANCE &&
                 Math.abs(rect.y - y) <= STATUS_POSITION_TOLERANCE
@@ -859,6 +1074,18 @@ export default class WindowBridgeExtension extends Extension {
     }
 
     disable() {
+        this._enabled = false;
+        for (const [obj, id] of this._liftSignals ?? [])
+            obj.disconnect(id);
+        this._liftSignals = [];
+        this._statusWins?.forEach(w => this._liftStatus(w));
+        for (const k of ['_grabBeginId', '_grabEndId']) {
+            if (this[k])
+                global.display.disconnect(this[k]);
+            this[k] = 0;
+        }
+        this._press = null;
+        this._movingStatus = null;
         if (this._createdId) {
             global.display.disconnect(this._createdId);
             this._createdId = 0;
@@ -889,6 +1116,7 @@ export default class WindowBridgeExtension extends Extension {
         }
         this._pointerInBox?.clear();
         this._handBackId = 0;
+        this._repinId = 0;
         for (const id of this._idleIds ?? [])
             GLib.source_remove(id);
         this._idleIds?.clear();
