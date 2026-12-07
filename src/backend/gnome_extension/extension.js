@@ -217,9 +217,12 @@ const POINTER_NEAR_MARGIN = 48;
 const STATUS_DRAG_THRESHOLD = 6;
 const STATUS_HOME_SNAP = 40;
 // Keep at least this much of the window's bottom (where the pill sits) and of
-// its centre (likewise) on its monitor. The pill may go over the dock and the
-// top bar: its actor lives in global.top_window_group, above Shell chrome
-// (see _liftStatus).
+// its centre (likewise) inside the work area, clear of the dock and the top
+// bar. The pill's actor stays in global.window_group with every other window:
+// moving it into global.top_window_group (above Shell chrome, so it could sit
+// over the dock) left Mutter's state corrupt (a g_hash_table_iter_next
+// assertion as the pill mapped) and gnome-shell 50.1 later segfaulted in
+// move_frame() on it, twice on 2026-12-07. Never reparent a window actor.
 const STATUS_MIN_BOTTOM = 48;
 const STATUS_MIN_SIDE = 48;
 const STATUS_POSITION_FILE = GLib.build_filenamev(
@@ -306,13 +309,6 @@ export default class WindowBridgeExtension extends Extension {
         this._buttonDown = false;
         this._press = null;
         this._movingStatus = null;
-        this._enabled = true;
-        const relift = () => this._statusWins.forEach(w => this._liftStatus(w));
-        this._liftSignals = [
-            [Main.overview, Main.overview.connect('showing', relift)],
-            [Main.overview, Main.overview.connect('hidden', relift)],
-            [Main.sessionMode, Main.sessionMode.connect('updated', relift)],
-        ];
         this._grabBeginId = global.display.connect('grab-op-begin',
             (_d, w) => this._onGrabOpBegin(w));
         this._grabEndId = global.display.connect('grab-op-end',
@@ -486,28 +482,6 @@ export default class WindowBridgeExtension extends Extension {
     _onGrabOpBegin(win) {
         if (this._statusWins.has(win))
             this._movingStatus = win;
-    }
-
-    // Keep the pill's actor in global.top_window_group, above Shell chrome
-    // (the dock, the top bar), so it can be dropped over them. Back in
-    // global.window_group while the screen is locked or the overview is up,
-    // so it never shows over the lock screen and stays out of the overview.
-    _liftStatus(win) {
-        try {
-            const actor = win.get_compositor_private();
-            const parent = actor?.get_parent();
-            if (!parent)
-                return;
-            const lift = this._enabled && !Main.sessionMode.isLocked &&
-                !Main.overview.visible;
-            const target = lift ? global.top_window_group : global.window_group;
-            if (parent === target)
-                return;
-            parent.remove_child(actor);
-            target.add_child(actor);
-        } catch (e) {
-            log(`wispr-flow-window-bridge: restacking the pill failed: ${e}`);
-        }
     }
 
     // A move of the pill ended (ours or Super+drag): keep it where it was
@@ -867,7 +841,6 @@ export default class WindowBridgeExtension extends Extension {
             if (isStatusTitle(win.get_title()) && !this._statusWired.has(win)) {
                 this._statusWired.add(win);
                 this._pinStatusBottomCenter(win);
-                this._liftStatus(win);
                 this._connectWin(win, 'position-changed', () =>
                     this._pinStatusBottomCenter(win)
                 );
@@ -875,10 +848,18 @@ export default class WindowBridgeExtension extends Extension {
                     this._pinStatusBottomCenter(win)
                 );
                 this._statusWins.add(win);
-                this._connectWin(win, 'unmanaged', () => {
+                // Forget the pill as soon as Mutter starts unmanaging it, so
+                // no idle re-pin or pointer tick touches a dying window.
+                const forget = () => {
                     this._statusWins.delete(win);
                     this._pointerInBox?.delete(win);
-                });
+                    if (this._movingStatus === win)
+                        this._movingStatus = null;
+                    if (this._press?.win === win)
+                        this._press = null;
+                };
+                this._connectWin(win, 'unmanaging', forget);
+                this._connectWin(win, 'unmanaged', forget);
                 // Re-evaluate if the pill lands on a different monitor.
                 this._connectWin(win, 'position-changed', () =>
                     this._updateClickThrough(win)
@@ -993,7 +974,8 @@ export default class WindowBridgeExtension extends Extension {
     // kept inside the work area, or at the bottom centre by default.
     _pinStatusBottomCenter(win) {
         try {
-            if (win.is_destroyed?.() || win === this._movingStatus)
+            if (win.is_destroyed?.() || win === this._movingStatus ||
+                !this._statusWins.has(win) || !win.get_compositor_private())
                 return;
             // Never move a window while any grab is in progress (see
             // _onGrabOpEnd); the next pin after it ends puts the pill right.
@@ -1004,15 +986,16 @@ export default class WindowBridgeExtension extends Extension {
             const pos = this._statusPos;
             const monitor = pos && pos.monitor < global.display.get_n_monitors()
                 ? pos.monitor : win.get_monitor();
-            const {homeX, homeY} = this._statusHome(win, monitor);
+            const {area, maxBottom, homeX, homeY} =
+                this._statusHome(win, monitor);
             let x = homeX, y = homeY;
             if (pos) {
                 const mon = global.display.get_monitor_geometry(monitor);
                 const cx = Math.min(Math.max(mon.x + pos.fx * mon.width,
-                    mon.x + STATUS_MIN_SIDE),
-                mon.x + mon.width - STATUS_MIN_SIDE);
+                    area.x + STATUS_MIN_SIDE),
+                area.x + area.width - STATUS_MIN_SIDE);
                 const bottom = Math.min(Math.max(mon.y + pos.fy * mon.height,
-                    mon.y + STATUS_MIN_BOTTOM), mon.y + mon.height);
+                    area.y + STATUS_MIN_BOTTOM), maxBottom);
                 x = Math.round(cx - width / 2);
                 y = Math.round(bottom - height);
             }
@@ -1074,11 +1057,6 @@ export default class WindowBridgeExtension extends Extension {
     }
 
     disable() {
-        this._enabled = false;
-        for (const [obj, id] of this._liftSignals ?? [])
-            obj.disconnect(id);
-        this._liftSignals = [];
-        this._statusWins?.forEach(w => this._liftStatus(w));
         for (const k of ['_grabBeginId', '_grabEndId']) {
             if (this[k])
                 global.display.disconnect(this[k]);

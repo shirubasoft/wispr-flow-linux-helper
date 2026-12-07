@@ -44,18 +44,10 @@ export default class Harness extends Extension {
             moveTo(hb.x - 300, hb.y - 300); await sleep(400);
             say(`hover-out ${k}`);
             moveTo(hb.x + hb.width / 2, hb.y + hb.height / 2); await sleep(600);
-            say(`hover-in ${k} lifted=${w.get_compositor_private().get_parent() === global.top_window_group}`);
+            say(`hover-in ${k} inWindowGroup=${w.get_compositor_private().get_parent() === global.window_group}`);
         }
         moveTo(hb.x - 300, hb.y - 300); await sleep(400);
         if (GLib.getenv('HARNESS_HOVER_ONLY')) {
-            const a = w.get_compositor_private();
-            a.get_parent().remove_child(a); global.window_group.add_child(a);
-            for (let k = 0; k < 2; k++) {
-                moveTo(hb.x - 300, hb.y - 300); await sleep(400);
-                say(`unlifted-out ${k}`);
-                moveTo(hb.x + hb.width / 2, hb.y + hb.height / 2); await sleep(600);
-                say(`unlifted-in ${k} lifted=${a.get_parent() === global.top_window_group}`);
-            }
             say('DONE'); return;
         }
         const b0 = box(w);
@@ -83,7 +75,7 @@ export default class Harness extends Extension {
             const a = w.get_compositor_private();
             const c = box(w); const pick = global.stage.get_actor_at_pos(Clutter.PickMode.ALL, c.x + c.width / 2, c.y + c.height / 2);
             let p = pick; while (p && p !== a) p = p.get_parent();
-            say(`  lifted=${a.get_parent() === global.top_window_group} pickIsPill=${p === a} pick=${pick?.constructor?.name}`);
+            say(`  inWindowGroup=${a.get_parent() === global.window_group} pickIsPill=${p === a} pick=${pick?.constructor?.name}`);
         }
         // Hover again after the drags: the client must still get the pointer.
         await sleep(800);

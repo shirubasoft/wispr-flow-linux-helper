@@ -12,7 +12,7 @@
 # app must still get the pointer, not just the extension.
 #
 # Environment:
-#   HARNESS_HOVER_ONLY=1      hover only: lifted, then back in window_group
+#   HARNESS_HOVER_ONLY=1      hover the pill only, no drags
 #   NESTED_CLIENT="cmd ..."   the pill client instead of fake-status.py, e.g.
 #                             an Electron app run by Wispr's own binary; it
 #                             must print a line containing "enter" on enter
@@ -46,7 +46,8 @@ disable-user-extensions=false
 welcome-dialog-last-shown-version='999'
 KF
 timeout 300 dbus-run-session -- bash "$here/inner.sh" "$T" "$label" > "$T/bus.log" 2>&1
-grep -a -E 'HARNESS|signal 11|JS ERROR' "$T/shell.log" | grep -v '  mid' | cut -c1-200
+grep -a -E "HARNESS|signal 11|JS ERROR|g_hash_table|libmutter-CRITICAL" "$T/shell.log" | grep -v '  mid' | cut -c1-200
 grep SHELL_ "$T/bus.log"; grep CLIENT "$T/client.log"; [[ -f $T/bg.log ]] && grep -c "BG enter" "$T/bg.log"
 grep -q 'HARNESS DONE' "$T/shell.log" && grep -q SHELL_ALIVE "$T/bus.log" && ! grep -aq 'JS ERROR' "$T/shell.log" &&
+  ! grep -aq 'g_hash_table_iter_next' "$T/shell.log" &&
   grep -q enter "$T/client.log"
