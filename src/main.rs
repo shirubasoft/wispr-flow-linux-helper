@@ -14,6 +14,7 @@
 mod backend;
 mod capture;
 mod keymap;
+mod meet;
 mod proto;
 
 use std::io::{Read, Write};
@@ -81,6 +82,16 @@ fn main() {
         .target(env_logger::Target::Stderr)
         .init();
 
+    // A browser started us as its native messaging host (the Meet speaker
+    // names extension): relay to the running helper and exit, nothing else.
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|a| meet::is_native_host_invocation(&a))
+    {
+        meet::run_native_host();
+        return;
+    }
+
     let started = Instant::now();
     log::info!(
         "wispr-flow-linux-helper starting (pid {})",
@@ -95,6 +106,9 @@ fn main() {
     // own — see capture/mod.rs). XInput2 on X11, evdev elsewhere. The returned
     // handle answers `CheckStaleKeys`. Independent of the focus/injection backend.
     let held_keys = capture::spawn(tx.clone());
+    // Live speaker names from Google Meet (see meet/mod.rs).
+    meet::install_browser_files();
+    meet::spawn_listener(tx.clone());
     // The backend gets its own sink for async helper-initiated events (focus).
     let mut be = backend::detect(tx);
     log::info!("backend = {}", be.name());
