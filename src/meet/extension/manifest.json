@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Wispr Flow Linux: Meet speaker names",
+  "version": "1.0.0",
+  "description": "Tells the Wispr Flow Notetaker on Linux who is speaking in a Google Meet call, so transcripts show names instead of \"Them\".",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo1Q5aHF8+grfRYXkHh6Y+GWJ3NarptGiDOvVoMxv7YzusLejjHjKwgb+5wB9W3rMHZblaiyqiVNjPxqKrUQpQyA0p6zcoDGUplJnrMhdnUZmcudR+7/3weOCDm83P6eGgOuyxktf6Qn5W5O/WP09PcHHXzjRfqWpRnWHc2l904jBnzm1uhLnkxhzT67gw/StSZqwSuX9wogk0Jzm/KQjkYhtiJkqIY5o7Kj7Z4DUs+5yPspsCh/O3pPhV7sXDJg8M7tkqoS7o38QiJ6aMQQAdmynbpyLJJcLwWgOnkiW65gAATeNIeWgLjikqpeCxDJIXRkOJFvAzN93TbadLiPFOwIDAQAB",
+  "minimum_chrome_version": "110",
+  "permissions": ["nativeMessaging"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

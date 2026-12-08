@@ -39,6 +39,7 @@ Recovered directly from the shipped Electron bundle — not guessed.
 | `SetFocusChangeDetectorState` → `AppInfoUpdate` | ⬜ (TODO: `PropertyNotify`) | ✅ **KDE** — focus events on fd 3, gated & deduped |
 | `GetSelectedTextViaCopy` | ⚠️ Ctrl+C copy-probe | ⚠️ Ctrl+C copy-probe |
 | `GetAccessibilityStatus` | ✅ (connection live) | ✅ (uinput live) |
+| `MeetingSpeakerChange` (helper → app) | ✅ Google Meet in Chrome/Chromium/Brave/Edge/Vivaldi, via the bundled browser extension | ✅ same |
 | everything else (intervals/BLE/panel/analytics…) | ACK no-op | ACK no-op |
 
 `detect()` picks Wayland when `$WAYLAND_DISPLAY` is set and `/dev/uinput` is
@@ -46,6 +47,34 @@ writable, else X11 (`$DISPLAY`), else a no-op stub.
 
 Design choice: unhandled commands are ACK'd as safe no-ops so the unmodified app
 stays healthy instead of relaunch-looping the helper. See `src/main.rs` dispatch.
+
+### Live speaker names (Google Meet)
+
+The Notetaker names remote speakers from `MeetingSpeakerChange` events. Wispr's
+Windows/Mac helpers read them from the meeting app's accessibility tree; Chrome
+on Linux keeps web pages off AT-SPI, so this helper ships a small browser
+extension instead (`src/meet/extension/`, embedded in the binary):
+
+1. At startup the helper writes the extension to
+   `~/.local/share/wispr-flow-linux/meet-extension/` and a native messaging
+   host manifest (`com.shirubasoft.wispr_flow_linux`) into every
+   Chromium-family browser config dir that exists.
+2. Load the extension once: `chrome://extensions` → Developer mode →
+   **Load unpacked** → that folder.
+3. In a Meet call the extension reads each participant tile twice a second
+   (audio-level element `.IisKdb`, silent when it has `gjg47c`; Meet's
+   active-speaker frame `.kssMZb` as a fallback) and sends a snapshot to the
+   browser's native host, which is this binary started with the extension's
+   origin as its argument. It forwards to the running helper over
+   `$XDG_RUNTIME_DIR/wispr-flow-linux-helper/meet.sock`, and the helper emits
+   `MeetingSpeakerChange` on fd 3.
+
+One remote speaker gives `matched`, several give `ambiguous`, nobody gives
+`unknown`. Your own tile is left out. Names never leave the machine. Meet stops
+updating its tiles while Chrome is completely hidden behind other windows, so
+keep the call visible somewhere for the best labels. The app side also needs
+the wispr-flow-linux patch `linux-speaker-observation-log.sh` for post-call
+names.
 
 ## Build
 
@@ -114,6 +143,9 @@ src/
     wl_clipboard.rs  in-process text/plain+text/html clipboard (ext_data_control)
     kwin.rs          KDE active-window bridge + focus-event source (zbus + KWin script)
     stub.rs          no-op fallback (keeps handshake alive on unsupported sessions)
+  meet/
+    mod.rs           Meet speaker names: browser files install, native host, socket listener
+    extension/       the Chrome extension (manifest, content script, service worker)
 test_harness.py      Electron stand-in: scripted handshake/info conversation
 live_inject_test.py  live PasteText + Ctrl+A/Ctrl+C round-trip against a focused editor
 focus_test.py        focus-event (AppInfoUpdate) streaming + SetFocusChangeDetectorState gating
