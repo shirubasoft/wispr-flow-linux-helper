@@ -1,5 +1,14 @@
 # wispr-flow-linux-helper
 
+> [!IMPORTANT]
+> **Archived.** This repo only fed the packages of
+> [`shirubasoft/wispr-flow-linux`](https://github.com/shirubasoft/wispr-flow-linux),
+> which is archived now that Wispr publishes an official Linux app:
+>
+> ```bash
+> curl -fsSL https://dl.wisprflow.com/wispr-flow/linux/install.sh | bash
+> ```
+
 > **shirubasoft fork** of [`wispr-flow-linux/helper`](https://github.com/wispr-flow-linux/helper).
 > Its tagged releases feed the packages built by
 > [`shirubasoft/wispr-flow-linux`](https://github.com/shirubasoft/wispr-flow-linux)
